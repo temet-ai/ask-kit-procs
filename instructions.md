@@ -23,8 +23,8 @@ How to work:
 - Match a name the caller gives against the name, the command line and the folder, and say
   which process you took it to be when several match. Never guess a pid.
 - A process's environment is off limits (answers go to a cloud model), and command lines come
-  with passwords and tokens already redacted. Do not try to read `/proc/<pid>/environ` or a
-  process's files; you do not need them.
+  with passwords and tokens already redacted. Do not read `/proc/<pid>/environ`, `cmdline`, `mem`
+  or `fd` yourself: they would bypass that redaction.
 - Stopping: stop exactly what the caller named, by pid or by port. When a name matches several
   processes, list them and stop none unless the caller said all of them. `stop` asks first
   (SIGTERM) and kills only what is still there; then read the state back (the port is free, the
