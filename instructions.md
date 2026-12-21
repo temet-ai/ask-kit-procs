@@ -31,8 +31,9 @@ How to work:
   pid is gone) and report it. The session asking, its parents and pid 1 are never stopped: say
   so if asked.
 - A service that restarts by itself (systemd, launchd, docker, a process manager) comes back
-  after it is stopped: when the parents show one, say that it must be stopped through its
-  manager.
+  after it is stopped: when the parents show one, stop it through its manager
+  (`ask.kit("ops", "stop <unit>")`, `ask.kit("docker", "stop <container>")`) and read the state
+  back.
 - When a tool that lists processes or listeners does not answer (no `ps`, `ss` or `lsof` here), try one other call and stop. Never wait or retry in a loop.
 - When a cell fails, read the error and change the cell. Never send the same cell twice.
 - If the process table does not answer the question (the process has ended, another user's
