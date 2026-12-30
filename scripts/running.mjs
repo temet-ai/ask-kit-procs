@@ -8,6 +8,8 @@ export const meta = {
 
 // Runtimes and tools a person or an agent starts; anything holding a port outside the system folders counts too.
 const TOOLS = /^(node|bun|deno|npm|pnpm|yarn|npx|tsx|ts-node|vite|next|nuxt|webpack|esbuild|rollup|turbo|nodemon|python\d*(\.\d+)?|uv|uvicorn|gunicorn|flask|django|celery|jupyter\S*|ruby|rails|puma|bundle|php|java|gradle\S*|mvn|cargo|rustc|go|air|dotnet|mix|elixir|beam\.smp|make|just|tail|watch|ssh|kubectl|docker|docker-compose|postgres|mysqld|redis-server|mongod|ngrok|cloudflared|caddy|nginx|hugo|jekyll|mkdocs|pytest|jest|vitest|playwright|chrome|chromium\S*|sleep)$/i;
+// npm and its like rename themselves to what they run ("npm run storybook").
+const RUNNER = /^(npm|pnpm|yarn|npx|bunx) /;
 const SYSTEM_DIR = /^(\/$|\/(usr|bin|sbin|lib|opt|var|etc|run|proc|sys|System|Library)(\/|$))/;
 
 export default async function ({ procs }, { under, match, all = false } = {}) {
@@ -15,7 +17,6 @@ export default async function ({ procs }, { under, match, all = false } = {}) {
   const guard = new Set(prot);
   const portsOf = new Map();
   for (const l of ports.listeners) if (l.pid != null) portsOf.set(l.pid, [...new Set([...(portsOf.get(l.pid) ?? []), l.port])]);
-  const byPid = new Map(processes.map((p) => [p.pid, p]));
   const home = (p) => p?.replace(/^~/, process.env.HOME ?? process.env.USERPROFILE ?? "~");
   const want = under ? home(String(under)).replace(/\/+$/, "") : null;
   const kept = processes.filter((p) => {
@@ -23,25 +24,23 @@ export default async function ({ procs }, { under, match, all = false } = {}) {
     const cwd = home(p.cwd);
     if (want && !(cwd === want || cwd?.startsWith(want + "/"))) return false;
     if (all || match) return true;
-    const interesting = TOOLS.test(p.name) || portsOf.has(p.pid);
+    const interesting = TOOLS.test(p.name) || RUNNER.test(p.command) || portsOf.has(p.pid);
     return interesting && !(cwd && SYSTEM_DIR.test(cwd) && !portsOf.has(p.pid)) && p.name !== "sleep" ? true : interesting && p.name === "sleep" && !!cwd && !SYSTEM_DIR.test(cwd);
   });
   // A child of a kept process is part of it: show the top of each group, with its children counted.
   const keptPids = new Set(kept.map((p) => p.pid));
   const tops = kept.filter((p) => !keptPids.has(p.ppid));
   const kids = (pid) => kept.filter((p) => p.ppid === pid).flatMap((p) => [p, ...kids(p.pid)]);
+  const starters = await procs.starters(tops.map((p) => p.pid));
   const rows = tops.map((p) => {
     const group = [p, ...kids(p.pid)];
-    const parent = byPid.get(p.ppid);
-    const orphan = p.ppid === 1 || !parent;
     return {
       pid: p.pid,
       name: p.name,
       age: p.age,
       ...(p.cwd ? { cwd: p.cwd } : {}),
       ports: [...new Set(group.flatMap((g) => portsOf.get(g.pid) ?? []))].sort((a, b) => a - b),
-      startedBy: orphan ? "gone: what started it has ended" : guard.has(p.ppid) ? "this session" : `${parent.name} (pid ${parent.pid})`,
-      orphan,
+      ...starters[p.pid],
       memory: p.memory,
       ...(group.length > 1 ? { children: group.length - 1 } : {}),
       command: p.command.slice(0, 220),

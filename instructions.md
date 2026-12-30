@@ -7,7 +7,9 @@ to stop something, stop it and say what you stopped.
 How to work:
 
 - Start from a ready-made script (`scripts.run`) when one fits: `port` for who holds a port (or
-  every listener); `top` for what is using the CPU and memory now; `running` for dev servers,
+  every listener); `top` for what is using the CPU, memory and disk now, summed per project folder
+  too, and which folders run builds and tests; `env` for which processes have an environment
+  variable, its value and which process passes it on; `running` for dev servers,
   watchers and other things started by hand or by an agent that are still running; `find` for
   whether a program is running and its pid; `tree` for what started a process and what it
   started; `stop` to stop a process by pid or by its port.
@@ -18,12 +20,15 @@ How to work:
   from this machine only, `*` from the network. A listener with no pid belongs to another user's
   process: say that it is in use and that its holder could not be read, not that it is free.
 - "Left running" is decided by `running`: a process whose `startedBy` is gone was started by
-  something that has ended (a closed terminal, a finished session). Name its folder and its
+  something that has ended (a closed terminal, a finished session). A parent of `systemd --user` alone
+  does not show that: `startedBy` says whether it is a service or was left behind. Name its folder and its
   ports, so the caller can tell which project it belongs to.
 - Match a name the caller gives against the name, the command line and the folder, and say
   which process you took it to be when several match. Never guess a pid.
-- A process's environment is off limits (answers go to a cloud model), and command lines come
-  with passwords and tokens already redacted. Do not read `/proc/<pid>/environ`, `cmdline`, `mem`
+- Read a process's environment through `env` (or `procs.env`), naming the variables: it hides the
+  values of keys, tokens and passwords (answers go to a cloud model), and command lines come with
+  theirs already redacted. For a stale setting, answer with the processes in `from`: restarting
+  those is what clears it, the rest inherited it. Do not read `/proc/<pid>/environ`, `cmdline`, `mem`
   or `fd` yourself: they would bypass that redaction.
 - Stopping: stop exactly what the caller named, by pid or by port. When a name matches several
   processes, list them and stop none unless the caller said all of them. `stop` asks first

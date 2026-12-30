@@ -19,7 +19,8 @@ boot time, `/etc/passwd` for user names, `/proc/meminfo`. Listeners: `ss -H -ltn
 `lsof -nP -iTCP -sTCP:LISTEN -Fpn`, else `/proc/net/tcp` and `tcp6` matched to processes through
 the socket links in `/proc/<pid>/fd`. macOS: `ps -axo pid=,ppid=,user=,state=,rss=,time=,lstart=,command=`
 and `lsof -a -d cwd -p <pids> -Fpn` for folders. Windows: `Get-CimInstance Win32_Process` and
-`netstat -ano -p TCP`. Never `/proc/<pid>/environ`.
+`netstat -ano -p TCP`. `/proc/<pid>/environ` only for the variables named, with
+the values of keys, tokens and passwords hidden. `/proc/<pid>/io` and `/proc/pressure` for disk use and waiting.
 
 It sends signals with `process.kill` only when asked for a change.
 
@@ -34,7 +35,8 @@ module `procs.mjs`, api `api.d.ts`, and two `[[actions]]`: `port` for "what is u
 gives rows of `{pid, ppid, name, user, state, rss, cpuSeconds, started, command, cwd, exe}`;
 command lines pass through `redact` once, there. On it: `list({match, user, sort, limit})`,
 `get(pid)`, `tree(pid)` (parents to pid 1, children with depth), `ports({port})`,
-`busy({seconds})` (two readings; the CPU time gained between them over the interval, 100 being
+`env(names, {match, pid, value})` (named variables grouped by value, with the processes whose
+parent does not have it), `busy({seconds, groups})` (two readings; the CPU time gained between them over the interval, 100 being
 one core), `memory()`, `protected()` (this process, its parents, pid 1) and `kill(pid, {tree,
 wait, force})`, which throws the "not in this ask" sentence without `act`, refuses the protected
 pids, sends SIGTERM, waits, sends SIGKILL to what is left, and counts a zombie as stopped.
@@ -43,17 +45,17 @@ Scripts in `scripts/` (each `export const meta = {purpose, params, returns, exam
 `export default async function ({procs}, params)`), each returning a `verdict` first: `port`,
 `top`, `running` (processes that are a runtime or tool a person starts, or hold a port, outside
 the system folders, grouped under their topmost process, with ports, folder, age and whether
-their parent has gone; the session asking is left out), `find`, `tree`, `stop` (by pid or by a
+their parent has gone; the session asking is left out), `env`, `find`, `tree`, `stop` (by pid or by a
 port's holders; reads the port back).
 
 `instructions.md` has the docker kit's structure: how to work (scripts first; CPU is about now;
-a port is decided by a listener and its address; never guess a pid; the environment is off
-limits; stop exactly what was named and read the state back; a managed service comes back) and
+a port is decided by a listener and its address; never guess a pid; the environment is
+read by variable name only; stop exactly what was named and read the state back; a managed service comes back) and
 the answer format.
 
 ## Bench
 
-`ask-kit kit test procs`. All eight questions are shots (`do`) against the machine as it is,
+`ask-kit kit test procs`. All ten questions are shots (`do`) against the machine as it is,
 chosen so they hold anywhere: port 1 has no listener, the kit's own process has parents, a
 made-up name matches nothing. They call no model. Questions for a model (`q`) are still to be
 added from real sessions: the times an agent ran `lsof -i`, `ps aux | grep` or `kill` by hand.

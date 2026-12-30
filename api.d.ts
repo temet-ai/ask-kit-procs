@@ -14,7 +14,7 @@ declare const procs: {
 
   // Processes, kernel threads left out. match: words that must all be in the name, the command line or the folder
   // (any case), or a /regex/. sort: "memory" (default), "cpu" (CPU time so far), "age" (oldest first), "new".
-  // limit default 30. A process's environment is never read.
+  // limit default 30.
   list(o?: { match?: string; user?: string; sort?: "memory" | "cpu" | "age" | "new"; limit?: number }): Promise<{ total: number; processes: Proc[]; leftOut?: number }>;
 
   // One process by pid, or "self" for the process answering. null when there is none.
@@ -22,6 +22,10 @@ declare const procs: {
 
   // What started a process and what it started: parents nearest first, up to pid 1; children with their depth.
   tree(pid: number | "self"): Promise<{ process: Proc | null; parents: Proc[]; children: (Proc & { depth: number })[]; childrenLeftOut?: number }>;
+
+  // What started each process. orphan: what started it has ended. A child of systemd (pid 1 or the user's own) is a service
+  // when systemd started it, and an orphan when it was handed over after its parent ended.
+  starters(pids: number | number[]): Promise<Record<number, { startedBy: string; orphan: boolean }>>;
 
   // TCP listeners with the process holding each. port keeps one port. `by` is what listed them (ss, lsof, /proc,
   // netstat). A listener of another user's process may have pid null and a note: it is in use, by whom is not known.
@@ -32,8 +36,22 @@ declare const procs: {
   // load is the 1, 5 and 15 minute load average; above `cores` there is more work than cores.
   busy(o?: { seconds?: number; limit?: number; min?: number }): Promise<{ seconds: number; cores: number; load: number[]; processes: { pid: number; name: string; cpuPercent: number; memory: string; age: string; cwd?: string; command: string }[] }>;
 
+  // groups: true adds the same use summed per checkout (or per program outside one), the folders running compilers
+  // and tests, and on Linux what reads and writes the disk most. ownMemory leaves out memory shared between processes.
+  busy(o: { groups: true; seconds?: number; limit?: number; min?: number }): Promise<{ seconds: number; cores: number; load: number[]; processes: object[];
+    groups: { folder?: string; program?: string; cpuPercent: number; ownMemory: string; processes: number; programs: Record<string, number> }[];
+    builds: { folder: string; running: Record<string, number>; cpuPercent: number; oldest: { pid: number; age: string; command: string } }[];
+    disk?: { pid: number; name: string; read: string; write: string; cwd?: string; command: string }[] }>;
+
+  // Named environment variables (exact, or a start and a *: "XDG_*") in the processes that have them, grouped by value.
+  // from: processes that have the value while their parent does not; the others inherited it. Values of keys, tokens and
+  // passwords are "<hidden>". It is the environment a process was started with. Linux only (readable: false elsewhere).
+  env(names: string | string[], o?: { match?: string; pid?: number; value?: string; limit?: number }): Promise<{ readable: boolean; note?: string; asked?: number; unreadable?: number; without?: number;
+    variables: { name: string; value: string; total: number; programs: Record<string, number>; from: (Proc & { startedBy: string | null; asking?: boolean })[]; fromLeftOut?: number; pids: number[] }[] }>;
+
   // The machine's memory. available counts what can be given to a program (caches included).
-  memory(): { total: string; available: string; used: string; usedPercent: number };
+  // On Linux also swap, and pressure: the percent of the last 10 seconds in which something waited for cpu, memory or io.
+  memory(): { total: string; available: string; used: string; usedPercent: number; swap?: { total: string; used: string }; pressure?: { cpu?: number; memory?: number; io?: number } };
 
   // The pids that are never stopped: this process, its parents (the agent that asked) and pid 1.
   protected(): Promise<number[]>;

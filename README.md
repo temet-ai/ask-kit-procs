@@ -10,6 +10,8 @@ Questions it is for:
 - What is using port 3000? (answered by a script, with no model)
 - Why is my machine slow: what is using the CPU and the memory?
 - What dev servers are still running, and which did the last session leave behind?
+- What drives the load, and which worktrees are running builds and tests?
+- Which processes still carry the old `HERDR_APP_HOME`, and which process passes it on? (Linux)
 - Is the worker running, since when, and what started it?
 - Stop whatever holds port 5173.
 
@@ -43,16 +45,18 @@ so it can stop only your own processes.
 
 - It never stops the process answering the question, any of its parents (the agent that asked,
   the terminal it runs in) or pid 1.
-- It never reads a process's environment, and passwords, tokens and keys in command lines
+- It reads a process's environment only for the variables named, and shows the values of keys,
+  tokens and passwords as `<hidden>`. Passwords, tokens and keys in command lines
   (`--password x`, `API_KEY=x`, `-u user:pass`, `postgres://user:pass@`, `Authorization:`
   headers, strings shaped like known keys) are shown as `<redacted>`. The redaction is by
   pattern: a secret passed in an unusual way can get through.
 
 ## How well it works
 
-`bench/questions.json` holds eight checks that run with no model on the machine as it is (a
+`bench/questions.json` holds ten checks that run with no model on the machine as it is (a
 port nothing listens on, the kit's own process tree, the CPU and memory reading).
-`ask-kit kit test procs` on 2026-11-20 on Linux: 8/8, all answered with no model. Stopping was
+`ask-kit kit test procs` on 2026-11-20 on Linux: 8/8 of the first eight, all answered with no model. `node test/env-and-groups.mjs` checks the
+environment, project folder and left-running answers on throwaway processes. Stopping was
 proved by hand on throwaway processes: a tree of children, a process that ignores SIGTERM, a
 process that had already ended, and the refusals for the session's own parents.
 
@@ -64,7 +68,8 @@ not run.
 ## What is in it
 
 `procs.mjs` reads processes and listeners and holds the rules above. Its scripts are `port`
-(who holds a port, or every listener), `top` (CPU now, memory, load), `running` (what was
+(who holds a port, or every listener), `top` (CPU, memory and disk now, load, use per project folder, builds and tests),
+`env` (which processes have an environment variable, and where its value comes in), `running` (what was
 started by hand or by an agent and is still there, with folders and ports), `find` (is a
 program running), `tree` (what started a process and what it started) and `stop`.
 [RECIPE.md](RECIPE.md) says what it reads and runs, and how to rebuild it.

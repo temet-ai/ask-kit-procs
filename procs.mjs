@@ -2,8 +2,8 @@
 // uses the CPU and memory, what a session left running, and stopping it when asked. Linux reads
 // /proc; macOS and the BSDs use ps and lsof; Windows uses PowerShell.
 //
-// Two rules. Answers go to a cloud model, so a process's environment is never read and passwords
-// and tokens in command lines are redacted. And the calls that stop a process exist only when the
+// Two rules. Answers go to a cloud model, so an environment is read only for the variables named, with
+// the values of keys, tokens and passwords hidden, and command lines are redacted. And the calls that stop a process exist only when the
 // caller asked for a change (act); they never stop this process, its parents (the agent that
 // asked) or pid 1.
 import { execFile } from "node:child_process";
@@ -33,6 +33,17 @@ const RULES = [
   [/\b(sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,})\b/g, "<redacted>"],
 ];
 export const redact = (s) => RULES.reduce((t, [re, to]) => t.replace(re, to), String(s ?? ""));
+
+// Environment variables whose value is never shown, whatever it looks like: only that they are set.
+const HIDDEN = new RegExp(`${CRED}|key|pass|cookie|dsn|signature`, "i");
+export const envValue = (name, value) => (HIDDEN.test(name) ? "<hidden>" : redact(value).slice(0, 300));
+// "HERDR_APP_HOME", "XDG_*" or a list of them, as one test on a variable's name.
+export function envNames(names) {
+  const list = [].concat(names ?? []).flatMap((n) => String(n).split(/[\s,]+/)).filter(Boolean);
+  if (!list.length) throw new Error("env needs the names of the variables, such as [\"HERDR_APP_HOME\", \"XDG_*\"]");
+  for (const n of list) if (!/^\w{2,}\*?$/.test(n)) throw new Error(`env: "${n}" is not a variable name; give a name, or its start and a * ("XDG_*")`);
+  return (name) => list.some((n) => (n.endsWith("*") ? name.startsWith(n.slice(0, -1)) : name === n));
+}
 
 const tilde = (p) => (p && (p === HOME || p.startsWith(HOME + path.sep)) ? `~${p.slice(HOME.length)}` : p);
 const human = (bytes) => (bytes >= 2 ** 30 ? `${(bytes / 2 ** 30).toFixed(1)} GB` : bytes >= 2 ** 20 ? `${Math.round(bytes / 2 ** 20)} MB` : `${Math.round(bytes / 1024)} KB`);
@@ -75,11 +86,16 @@ function linuxOne(pid) {
       exe = fs.readlinkSync(`/proc/${pid}/exe`).replace(/ \(deleted\)$/, "");
     } catch {}
     let uid = null;
+    let own = null; // memory no other process shares, swapped out or not
     try {
-      uid = Number(/^Uid:\s+(\d+)/m.exec(fs.readFileSync(`/proc/${pid}/status`, "utf8"))?.[1]);
+      const status = fs.readFileSync(`/proc/${pid}/status`, "utf8");
+      const kb = (field) => Number(new RegExp(`^${field}:\\s+(\\d+) kB`, "m").exec(status)?.[1] ?? 0) * 1024;
+      uid = Number(/^Uid:\s+(\d+)/m.exec(status)?.[1]);
+      own = kb("RssAnon") + kb("VmSwap");
     } catch {}
     const started = bootTime() + Number(f[19]) / TICK;
-    return { pid, ppid: Number(f[1]), state: f[0], name: comm.length === 15 && exe && path.basename(exe).startsWith(comm) ? path.basename(exe) : comm, user: uid == null ? null : userOf(uid), cpuSeconds: (Number(f[11]) + Number(f[12])) / TICK, rss: Number(f[21]) * 4096, threads: Number(f[17]), started, command: cmdline.length ? cmdline.join(" ") : `[${comm}]`, kernel: !cmdline.length && !exe, cwd, exe };
+    // node names its main thread node-MainThread; a long name is cut to 15 characters.
+    return { pid, ppid: Number(f[1]), state: f[0], name: exe && (comm === `${path.basename(exe)}-MainThread` || (comm.length === 15 && path.basename(exe).startsWith(comm))) ? path.basename(exe) : comm, user: uid == null ? null : userOf(uid), cpuSeconds: (Number(f[11]) + Number(f[12])) / TICK, rss: Number(f[21]) * 4096, own, threads: Number(f[17]), started, command: cmdline.length ? cmdline.join(" ") : `[${comm}]`, kernel: !cmdline.length && !exe, cwd, exe };
   } catch {
     return null; // it ended, or it is not ours to read
   }
@@ -90,6 +106,54 @@ const linuxAll = () =>
     .filter((d) => /^\d+$/.test(d))
     .map((d) => linuxOne(Number(d)))
     .filter(Boolean);
+
+// Bytes read from and written to disk since the process started; null for another user's process.
+function linuxIo(pid) {
+  try {
+    const t = fs.readFileSync(`/proc/${pid}/io`, "utf8");
+    return { read: Number(/^read_bytes: (\d+)/m.exec(t)[1]), write: Number(/^write_bytes: (\d+)/m.exec(t)[1]) };
+  } catch {
+    return null;
+  }
+}
+// The share of the last 10 seconds in which some process waited for the CPU, memory or disk.
+function linuxPressure() {
+  const out = {};
+  for (const what of ["cpu", "memory", "io"]) {
+    try {
+      out[what] = Math.round(Number(/^some avg10=([\d.]+)/m.exec(fs.readFileSync(`/proc/pressure/${what}`, "utf8"))[1]));
+    } catch {}
+  }
+  return Object.keys(out).length ? out : null;
+}
+
+// The systemd unit a process runs in, and whether systemd itself started it (it then carries its own pid in
+// SYSTEMD_EXEC_PID; what it starts inherits the number, so theirs differs). started is null when it cannot be read.
+function linuxUnit(pid) {
+  let unit = null;
+  let started = null;
+  try {
+    unit = /([^/\n]+\.(?:service|scope))\n?$/.exec(fs.readFileSync(`/proc/${pid}/cgroup`, "utf8"))?.[1] ?? null;
+    started = /(?:^|\0)SYSTEMD_EXEC_PID=(\d+)/.exec(fs.readFileSync(`/proc/${pid}/environ`, "utf8"))?.[1] === String(pid);
+  } catch {}
+  return { unit, started };
+}
+
+// ---- grouping by project ----
+// The checkout (repository or worktree) a folder is in, or null.
+const repoOf = (cache) => (dir) => {
+  if (!dir) return null;
+  if (cache.has(dir)) return cache.get(dir);
+  const up = path.dirname(dir);
+  const found = fs.existsSync(path.join(dir, ".git")) ? dir : up === dir ? null : repoOf(cache)(up);
+  cache.set(dir, found);
+  return found;
+};
+const BUILD = /^(cargo(-\w+)?|rustc|clippy-driver|rustdoc|cc1(plus)?|ld(\.\w+)?|mold|lld|collect2|tsc|esbuild|webpack|rollup|vitest|jest|pytest|gradle|mvn|javac|make|ninja|cmake|go|xcodebuild|swift-build)$/;
+const BUILD_CMD = /^\S*(node|bun|deno|python[\d.]*|java)\s[^|;]*?\b(vitest|jest|pytest|tsc|webpack|rollup|playwright test|vite(\.js)? build|gradle)\b/;
+// esbuild --service is the idle helper of a dev server, not a build.
+const isBuild = (r) => (BUILD.test(r.name) && !/ --service=/.test(r.command)) || BUILD_CMD.test(r.command);
+const counts = (rows) => Object.fromEntries(Object.entries(rows.reduce((a, r) => ((a[r.name] = (a[r.name] ?? 0) + 1), a), {})).sort((a, b) => b[1] - a[1]).slice(0, 6));
 
 // ---- macOS, BSD (and Linux as a cross-check): ps ----
 const MONTHS = { Jan: 0, Feb: 1, Mar: 2, Apr: 3, May: 4, Jun: 5, Jul: 6, Aug: 7, Sep: 8, Oct: 9, Nov: 10, Dec: 11 };
@@ -241,6 +305,53 @@ export function make({ push = () => {}, act = false, settings = {} } = {}) {
 
   const view = (r) => ({ pid: r.pid, ppid: r.ppid, name: r.name, user: r.user, state: r.state, memory: human(r.rss), rssBytes: r.rss, cpuSeconds: Math.round(r.cpuSeconds * 10) / 10, started: new Date(r.started * 1000).toISOString(), age: age(r.age), ...(r.cwd ? { cwd: tilde(r.cwd) } : {}), command: r.command });
 
+  // Words that must all be in the name, the command or the folder (any case), or a /regex/.
+  const matches = (match) => {
+    const rx = match && /^\/(.+)\/([a-z]*)$/.exec(String(match));
+    const re = rx && new RegExp(rx[1], "i");
+    const words = match && !rx ? String(match).toLowerCase().split(/\s+/).filter(Boolean) : [];
+    return (r) => {
+      const hay = `${r.name} ${r.command} ${r.cwd ?? ""}`;
+      return re ? re.test(hay) : words.every((w) => hay.toLowerCase().includes(w));
+    };
+  };
+
+  // Use summed per checkout; a process outside every checkout counts under its program's name.
+  const grouped = (rows, measured, disk, limit) => {
+    const repo = repoOf(new Map());
+    const pct = new Map(measured.map((x) => [x.r.pid, x.pct]));
+    const sets = new Map();
+    for (const r of rows) {
+      const folder = repo(r.cwd);
+      const key = folder ?? r.name;
+      if (!sets.has(key)) sets.set(key, { ...(folder ? { folder: tilde(folder) } : { program: r.name }), rows: [] });
+      sets.get(key).rows.push(r);
+    }
+    const all = [...sets.values()].map(({ rows: rs, ...g }) => {
+      const cpu = rs.reduce((n, r) => n + (pct.get(r.pid) ?? 0), 0);
+      const mem = rs.reduce((n, r) => n + (r.own ?? r.rss), 0);
+      return { g: { ...g, cpuPercent: Math.round(cpu), ownMemory: human(mem), processes: rs.length, programs: counts(rs) }, cpu, mem };
+    });
+    const top = new Set([...[...all].sort((a, b) => b.cpu - a.cpu).filter((x) => x.cpu >= 1).slice(0, limit), ...[...all].sort((a, b) => b.mem - a.mem).slice(0, limit)]);
+    const groups = [...top].sort((a, b) => b.cpu - a.cpu || b.mem - a.mem).map((x) => x.g);
+    const where = new Map();
+    for (const r of rows.filter(isBuild)) {
+      const k = tilde(repo(r.cwd) ?? r.cwd) ?? "folder not known";
+      where.set(k, [...(where.get(k) ?? []), r]);
+    }
+    const builds = [...where].map(([folder, rs]) => {
+      const first = rs.reduce((a, r) => (r.started < a.started ? r : a));
+      return { folder, running: counts(rs), cpuPercent: Math.round(rs.reduce((n, r) => n + (pct.get(r.pid) ?? 0), 0)), oldest: { pid: first.pid, age: age(first.age), command: first.command.slice(0, 160) } };
+    }).sort((a, b) => b.cpuPercent - a.cpuPercent);
+    if (!disk) return { groups, builds };
+    const rate = (n) => `${(n / disk.seconds / 2 ** 20).toFixed(1)} MB/s`;
+    const moved = measured.map(({ r }) => {
+      const [was, now] = [disk.io.get(r.pid), linuxIo(r.pid)];
+      return was && now ? { r, read: now.read - was.read, write: now.write - was.write } : null;
+    }).filter((x) => x && (x.read + x.write) / disk.seconds >= 100_000).sort((a, b) => b.read + b.write - a.read - a.write).slice(0, limit);
+    return { groups, builds, disk: moved.map(({ r, read, write }) => ({ pid: r.pid, name: r.name, read: rate(read), write: rate(write), ...(r.cwd ? { cwd: tilde(r.cwd) } : {}), command: r.command.slice(0, 160) })) };
+  };
+
   const self = process.pid;
   const protectedPids = async () => {
     const rows = await all();
@@ -264,14 +375,36 @@ export function make({ push = () => {}, act = false, settings = {} } = {}) {
      */
     async list(o = {}) {
       const rows = (await all({ cwd: true })).filter((r) => !r.kernel);
-      const rx = o.match && /^\/(.+)\/([a-z]*)$/.exec(String(o.match));
-      const words = o.match && !rx ? String(o.match).toLowerCase().split(/\s+/).filter(Boolean) : [];
-      const hay = (r) => `${r.name} ${r.command} ${r.cwd ?? ""}`;
-      let kept = rows.filter((r) => (!o.user || r.user === o.user) && (rx ? new RegExp(rx[1], "i").test(hay(r)) : words.every((w) => hay(r).toLowerCase().includes(w))));
+      const fits = matches(o.match);
+      let kept = rows.filter((r) => (!o.user || r.user === o.user) && fits(r));
       const key = { memory: (r) => -r.rss, cpu: (r) => -r.cpuSeconds, age: (r) => r.started, new: (r) => -r.started }[o.sort ?? "memory"] ?? ((r) => -r.rss);
       kept = kept.sort((a, b) => key(a) - key(b));
       const limit = o.limit ?? 30;
       return { total: kept.length, processes: kept.slice(0, limit).map(view), ...(kept.length > limit ? { leftOut: kept.length - limit } : {}) };
+    },
+
+    /**
+     * What started each of these processes: {pid: {startedBy, orphan}}. orphan: what started it has ended. A process whose
+     * parent is systemd (pid 1 or the user's own) is a service when systemd started it, and an orphan handed over when not.
+     */
+    async starters(pids) {
+      const rows = await all();
+      const by = new Map(rows.map((r) => [r.pid, r]));
+      const guard = await protectedPids();
+      const manager = (r) => !r || r.pid === 1 || (r.name === "systemd" && / --user\b/.test(r.command));
+      const linux = PLATFORM === "linux" && !forcePs;
+      const units = new Map(linux ? rows.filter((r) => manager(by.get(r.ppid))).map((r) => [r.pid, linuxUnit(r.pid)]) : []);
+      // Units with a process systemd started: anything else handed over in them was left behind by it.
+      const led = new Set([...units.values()].filter((u) => u.started).map((u) => u.unit));
+      const gone = { startedBy: "gone: what started it has ended", orphan: true };
+      return Object.fromEntries([].concat(pids).map((pid) => {
+        const parent = by.get(by.get(Number(pid))?.ppid);
+        if (!manager(parent)) return [pid, { startedBy: guard.has(parent.pid) ? "this session" : `${parent.name} (pid ${parent.pid})`, orphan: false }];
+        const u = units.get(Number(pid));
+        if (u?.unit?.endsWith(".service") && (u.started || !led.has(u.unit))) return [pid, { startedBy: `systemd, as ${u.unit}`, orphan: false }];
+        if (u?.unit?.startsWith("app-")) return [pid, { startedBy: `the desktop, as ${u.unit}`, orphan: false }];
+        return [pid, u?.unit ? { ...gone, startedBy: `${gone.startedBy} (in ${u.unit})` } : gone];
+      }));
     },
 
     /** One process by pid ("self" is this one): its row, or null when no such process. */
@@ -330,31 +463,77 @@ export function make({ push = () => {}, act = false, settings = {} } = {}) {
     /**
      * What is using the CPU now: two readings `seconds` apart (default 1), so the share is of this moment, not of the
      * process's whole life. {seconds, cores, processes:[{pid, name, cpuPercent (100 = one core), memory, command, cwd?}]}.
+     * o.groups: true adds `groups` (the same use summed per checkout, or per program outside one), `builds` (compilers and
+     * test runs per folder) and `disk` (what reads and writes most; Linux, own processes).
      */
     async busy(o = {}) {
       const seconds = Math.min(Math.max(Number(o.seconds ?? 1), 0.2), 10);
       const a = await all();
+      const linux = PLATFORM === "linux" && !forcePs;
+      const io = new Map(o.groups && linux ? a.map((r) => [r.pid, linuxIo(r.pid)]) : []);
+      const ioAt = Date.now();
       await new Promise((r) => setTimeout(r, seconds * 1000));
       const b = await all({ cwd: true });
       const before = new Map(a.map((r) => [r.pid, r]));
-      const rows = b
+      const both = b
         .filter((r) => !r.kernel && before.has(r.pid) && before.get(r.pid).started === r.started)
-        .map((r) => ({ r, pct: ((r.cpuSeconds - before.get(r.pid).cpuSeconds) / seconds) * 100 }))
+        .map((r) => ({ r, pct: ((r.cpuSeconds - before.get(r.pid).cpuSeconds) / seconds) * 100 }));
+      const extra = o.groups ? grouped(b.filter((r) => !r.kernel), both, linux ? { io, seconds: (Date.now() - ioAt) / 1000 } : null, o.limit ?? 10) : {};
+      const rows = both
         .filter((x) => x.pct >= (o.min ?? 0.5))
         .sort((x, y) => y.pct - x.pct)
         .slice(0, o.limit ?? 10);
-      return { seconds, cores: os.cpus().length, load: os.loadavg().map((n) => Math.round(n * 100) / 100), processes: rows.map(({ r, pct }) => ({ pid: r.pid, name: r.name, cpuPercent: Math.round(pct), memory: human(r.rss), age: age(r.age), ...(r.cwd ? { cwd: tilde(r.cwd) } : {}), command: r.command.slice(0, 200) })) };
+      return { seconds, cores: os.cpus().length, load: os.loadavg().map((n) => Math.round(n * 100) / 100), processes: rows.map(({ r, pct }) => ({ pid: r.pid, name: r.name, cpuPercent: Math.round(pct), memory: human(r.rss), age: age(r.age), ...(r.cwd ? { cwd: tilde(r.cwd) } : {}), command: r.command.slice(0, 200) })), ...extra };
     },
 
-    /** Memory of the machine: {total, free, used, usedPercent} in bytes and text. */
+    /**
+     * The value of named environment variables in the processes that have them, grouped by value. names: a name, or a list,
+     * each exact or a start and a * ("XDG_*"). o.match and o.pid keep some processes; o.value keeps values holding that text.
+     * `from` is where a value comes in: processes that have it while their parent does not. The rest inherited it.
+     */
+    async env(names, o = {}) {
+      const wanted = envNames(names);
+      if (PLATFORM !== "linux") return { readable: false, note: "another process's environment can be read on Linux only", variables: [] };
+      const started = Date.now();
+      const rows = (await all({ cwd: true })).filter((r) => !r.kernel);
+      const by = new Map(rows.map((r) => [r.pid, r]));
+      const envs = new Map();
+      for (const r of rows) {
+        try {
+          const vars = fs.readFileSync(`/proc/${r.pid}/environ`, "utf8").split("\0").map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1)]);
+          envs.set(r.pid, new Map(vars.filter(([k]) => k && wanted(k))));
+        } catch {} // another user's, or it has ended
+      }
+      const asked = rows.filter((r) => (o.pid == null || r.pid === Number(o.pid)) && matches(o.match)(r));
+      const read = asked.filter((r) => envs.has(r.pid));
+      const guard = await protectedPids();
+      const found = new Map(); // name, then value -> processes
+      for (const r of read) for (const [k, v] of envs.get(r.pid)) if (o.value == null || (!HIDDEN.test(k) && v.includes(String(o.value)))) found.set(`${k}\0${v}`, [...(found.get(`${k}\0${v}`) ?? []), r]);
+      const variables = [...found].map(([key, holders]) => {
+        const name = key.slice(0, key.indexOf("\0"));
+        const value = key.slice(name.length + 1);
+        // The parent's own environment decides, whether or not the parent was asked about.
+        const from = holders.filter((r) => envs.get(r.ppid)?.get(name) !== value).sort((a, b) => a.started - b.started);
+        const row = (r) => ({ ...view(r), command: r.command.slice(0, 200), startedBy: by.has(r.ppid) ? `${by.get(r.ppid).name} (pid ${r.ppid})` : null, ...(guard.has(r.pid) ? { asking: true } : {}) });
+        return { name, value: envValue(name, value), total: holders.length, programs: counts(holders), from: from.slice(0, o.limit ?? 10).map(row), ...(from.length > (o.limit ?? 10) ? { fromLeftOut: from.length - (o.limit ?? 10) } : {}), pids: holders.map((r) => r.pid).slice(0, 60) };
+      }).sort((a, b) => a.name.localeCompare(b.name) || b.total - a.total);
+      note("read named environment variables (/proc)", started, variables.length);
+      return { readable: true, asked: asked.length, unreadable: asked.length - read.length, without: read.filter((r) => !envs.get(r.pid).size).length, variables };
+    },
+
+    /** Memory of the machine: {total, free, used, usedPercent} in bytes and text; on Linux also swap and pressure. */
     memory() {
       const total = os.totalmem();
       let free = os.freemem();
+      let swap = null;
       try {
-        const m = /^MemAvailable:\s+(\d+) kB/m.exec(fs.readFileSync("/proc/meminfo", "utf8"));
-        if (m) free = Number(m[1]) * 1024; // what can be given to a program, caches included
+        const info = fs.readFileSync("/proc/meminfo", "utf8");
+        const kb = (f) => Number(new RegExp(`^${f}:\\s+(\\d+) kB`, "m").exec(info)?.[1] ?? NaN) * 1024;
+        if (kb("MemAvailable")) free = kb("MemAvailable"); // what can be given to a program, caches included
+        if (kb("SwapTotal")) swap = { total: human(kb("SwapTotal")), used: human(kb("SwapTotal") - kb("SwapFree")) };
       } catch {}
-      return { total: human(total), available: human(free), used: human(total - free), usedPercent: Math.round(((total - free) / total) * 100) };
+      const pressure = linuxPressure();
+      return { total: human(total), available: human(free), used: human(total - free), usedPercent: Math.round(((total - free) / total) * 100), ...(swap ? { swap } : {}), ...(pressure ? { pressure } : {}) };
     },
   };
 
